@@ -1,27 +1,30 @@
 # -*- coding: utf-8 -*-
 """无畏契约每日商店自动获取器（本地版）
 纯标准库实现，零第三方依赖。流程：
-1. QQ 扫码登录（掌上无畏契约授权链路）→ 保存 userId/tid 凭证
-2. 本地 HTTP 服务 (localhost:4175) 提供 /api/shop，供网页"自动获取今日商店"按钮调用
+1. 本地 HTTP 服务 (localhost:4175) 提供 /api/shop，供网页"自动获取今日商店"按钮调用
+2. 登录凭证缺失或失效时，不再需要手动删除 auth.json：
+   服务会在网页里弹出 QQ 扫码二维码，扫码成功后自动保存凭证并继续获取商店
 用法：
-  双击启动脚本，或命令行运行：python val_shop_fetcher.py
-  首次运行会自动弹二维码，用手机 QQ 扫码后凭证自动保存到 auth.json
+   双击「启动商店自动获取器.cmd」，或命令行运行：python val_shop_fetcher.py
+   只想在命令行扫码（不打开网页）：python val_shop_fetcher.py --login
 """
-import base64
 import http.server
-import io
 import json
 import os
 import random
 import re
+import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.cookies import SimpleCookie
 from pathlib import Path
 
 PORT = 4175
+SERVER_VERSION = 2
+
 AUTH_FILE = Path(__file__).resolve().parent / "auth.json"
 QR_FILE = Path(__file__).resolve().parent / "qr_login.png"
 
@@ -203,110 +206,164 @@ def _build_pt_openlogin_data(query_map: dict) -> str:
     return urllib.parse.urlencode(items)
 
 
-def qq_login(timeout_sec: int = 60):
-    """QQ 扫码登录。返回 (userId, tid)；失败抛异常。二维码写入 qr_login.png 并自动打开。"""
-    http = Http()
-    login_url = LOGIN_URL_TEMPLATE
-    headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9",
-        "Referer": "https://openmobile.qq.com/",
-        "X-Requested-With": "com.tencent.apps.valorant",
-    }
-    # 1. 访问 xlogin 初始化会话
-    status, body = http.request(login_url, headers=headers)
-    page = body.decode("utf-8", errors="ignore")
-    login_sig = ""
-    m = re.search(r"g_login_sig=encodeURIComponent\(\"([^\"]+)\"\)", page)
-    if m:
-        login_sig = m.group(1)
-    login_sig = login_sig or http.cookies.get("pt_login_sig", "")
+class LoginSession:
+    """一次可被网页观察的扫码登录会话。
 
-    parsed = urllib.parse.urlparse(login_url)
-    query_map = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-    u1 = query_map.get("s_url", ["http://connect.qq.com"])[0]
-    pt_uistyle = query_map.get("style", ["35"])[0]
-    ptlang = query_map.get("ptlang", ["2052"])[0]
-    jsver = "28d22679"
-    m2 = re.search(r"/monorepo/([0-9A-Za-z]+)/ptlogin/js/", page)
-    if m2:
-        jsver = m2.group(1)
-    pt_openlogin_data = _build_pt_openlogin_data(query_map)
+    状态机：starting -> waiting ->（scanned）-> success / expired / error
+    网页通过 /api/qr.png 取二维码图片、通过 /api/login/status 轮询状态。
+    """
 
-    # 2. 获取二维码
-    qr_params = {
-        "s": "8", "e": "0", "appid": PTQR_AID, "type": "0",
-        "t": str(random.random()), "u1": u1, "daid": PTQR_DAID,
-        "pt_3rd_aid": PTQR_THIRD_AID,
-    }
-    qr_headers = {"Referer": login_url, "Accept": "image/*,*/*;q=0.8",
-                  "X-Requested-With": "com.tencent.apps.valorant"}
-    status, qr_bytes = http.request(PTQR_SHOW_URL, params=qr_params, headers=qr_headers)
-    if not qr_bytes:
-        raise RuntimeError("二维码获取失败")
-    qrsig = http.cookies.get("qrsig", "")
-    if not qrsig:
-        raise RuntimeError("未获取到 qrsig")
-    QR_FILE.write_bytes(qr_bytes)
-    ptqrtoken = _calc_ptqrtoken(qrsig)
-    print("二维码已保存到:", QR_FILE)
-    # 自动打开二维码图片（Windows 默认看图器）
-    try:
-        os.startfile(str(QR_FILE))
-    except Exception:
-        pass
-    print("请在 120 秒内用手机 QQ 扫描弹出的二维码（需使用绑定无畏契约的 QQ）…")
+    def __init__(self, timeout_sec: int = 150):
+        self.http = Http()
+        self.state = "starting"
+        self.message = ""
+        self.qr_bytes = b""
+        self.result = None
+        self.timeout = timeout_sec
+        self.login_sig = ""
+        self.u1 = "http://connect.qq.com"
+        self.pt_uistyle = "35"
+        self.ptlang = "2052"
+        self.jsver = "28d22679"
+        self.pt_openlogin_data = ""
+        self.ptqrtoken = 0
+        self.poll_headers = {}
+        self._finished = False
 
-    # 3. 轮询登录状态
-    poll_headers = {"Referer": login_url, "Accept": "*/*",
-                    "X-Requested-With": "com.tencent.apps.valorant"}
-    start = time.time()
-    while time.time() - start < timeout_sec:
-        params = {
-            "u1": u1, "from_ui": "1", "type": "1", "ptlang": ptlang,
-            "ptqrtoken": str(ptqrtoken), "daid": PTQR_DAID, "aid": PTQR_AID,
-            "pt_3rd_aid": PTQR_THIRD_AID, "pt_openlogin_data": pt_openlogin_data,
-            "device": "2", "ptopt": "1", "pt_uistyle": pt_uistyle,
-            "jsver": jsver, "r": str(random.random()),
+    # -- 第 1、2 步：初始化会话并抓取二维码 --
+    def prepare(self):
+        http = self.http
+        login_url = LOGIN_URL_TEMPLATE
+        headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Referer": "https://openmobile.qq.com/",
+            "X-Requested-With": "com.tencent.apps.valorant",
         }
-        if login_sig:
-            params["login_sig"] = login_sig
-        status, body = http.request(PTQR_LOGIN_URL, params=params, headers=poll_headers)
-        cb = _parse_ptui_callback(body.decode("utf-8", errors="ignore"))
-        if not cb:
+        status, body = http.request(login_url, headers=headers)
+        page = body.decode("utf-8", errors="ignore")
+        m = re.search(r"g_login_sig=encodeURIComponent\(\"([^\"]+)\"\)", page)
+        self.login_sig = (m.group(1) if m else "") or http.cookies.get("pt_login_sig", "")
+
+        query_map = urllib.parse.parse_qs(urllib.parse.urlparse(login_url).query, keep_blank_values=True)
+        self.u1 = query_map.get("s_url", ["http://connect.qq.com"])[0]
+        self.pt_uistyle = query_map.get("style", ["35"])[0]
+        self.ptlang = query_map.get("ptlang", ["2052"])[0]
+        self.jsver = "28d22679"
+        m2 = re.search(r"/monorepo/([0-9A-Za-z]+)/ptlogin/js/", page)
+        if m2:
+            self.jsver = m2.group(1)
+        self.pt_openlogin_data = _build_pt_openlogin_data(query_map)
+
+        qr_params = {
+            "s": "8", "e": "0", "appid": PTQR_AID, "type": "0",
+            "t": str(random.random()), "u1": self.u1, "daid": PTQR_DAID,
+            "pt_3rd_aid": PTQR_THIRD_AID,
+        }
+        qr_headers = {"Referer": login_url, "Accept": "image/*,*/*;q=0.8",
+                      "X-Requested-With": "com.tencent.apps.valorant"}
+        status, qr_bytes = http.request(PTQR_SHOW_URL, params=qr_params, headers=qr_headers)
+        if not qr_bytes:
+            raise RuntimeError("二维码获取失败")
+        if not http.cookies.get("qrsig", ""):
+            raise RuntimeError("未获取到 qrsig")
+        self.qr_bytes = qr_bytes
+        self.ptqrtoken = _calc_ptqrtoken(http.cookies["qrsig"])
+        self.poll_headers = {"Referer": login_url, "Accept": "*/*",
+                             "X-Requested-With": "com.tencent.apps.valorant"}
+        try:
+            QR_FILE.write_bytes(qr_bytes)
+        except Exception:
+            pass
+
+    def start(self):
+        self.state = "starting"
+        try:
+            self.prepare()
+        except Exception as e:
+            self.state = "error"
+            self.message = str(e)
+            self._finished = True
+            return self
+        self.state = "waiting"
+        self.message = "等待扫码"
+        threading.Thread(target=self._poll, daemon=True).start()
+        return self
+
+    # -- 第 3 步：轮询扫码状态 --
+    def _poll(self):
+        start = time.time()
+        while time.time() - start < self.timeout and not self._finished:
+            params = {
+                "u1": self.u1, "from_ui": "1", "type": "1", "ptlang": self.ptlang,
+                "ptqrtoken": str(self.ptqrtoken), "daid": PTQR_DAID, "aid": PTQR_AID,
+                "pt_3rd_aid": PTQR_THIRD_AID, "pt_openlogin_data": self.pt_openlogin_data,
+                "device": "2", "ptopt": "1", "pt_uistyle": self.pt_uistyle,
+                "jsver": self.jsver, "r": str(random.random()),
+            }
+            if self.login_sig:
+                params["login_sig"] = self.login_sig
+            try:
+                status, body = self.http.request(PTQR_LOGIN_URL, params=params,
+                                                 headers=self.poll_headers)
+                cb = _parse_ptui_callback(body.decode("utf-8", errors="ignore"))
+            except Exception:
+                time.sleep(2)
+                continue
+            if not cb:
+                time.sleep(2)
+                continue
+            code = cb["code"]
+            if code == "0":
+                self.state = "scanned"
+                self.message = "扫码成功，正在换取凭证…"
+                try:
+                    self._finish_login(cb["redirect_url"])
+                except Exception as e:
+                    self.state = "error"
+                    self.message = str(e)
+                self._finished = True
+                return
+            if code == "65":
+                self.state = "expired"
+                self.message = "二维码已失效"
+                self._finished = True
+                return
+            if code == "67":
+                self.state = "scanned"
+                self.message = "已扫码，请在手机上确认登录"
             time.sleep(2)
-            continue
-        code = cb["code"]
-        if code == "0":
-            print("扫码成功，正在换取凭证…")
-            login_data = _extract_login_data(cb["redirect_url"])
-            if not (login_data.get("openid") and login_data.get("access_token")):
-                # 尝试通过 keystr 补全
-                for key in ("redirect_uri_key", "keystr", "key"):
-                    keystr = login_data.get(key, "")
-                    if not keystr:
-                        continue
-                    try:
-                        s2, b2 = http.request(OPENMOBILE_REDIRECT_URL, params={"keystr": keystr},
-                                              headers={"Referer": "https://imgcache.qq.com/"})
-                        auth_url = _extract_auth_url(b2.decode("utf-8", errors="ignore"))
-                        if auth_url:
-                            extra = _extract_login_data(auth_url)
-                            for k in ("openid", "access_token", "appid", "pay_token"):
-                                if not login_data.get(k) and extra.get(k):
-                                    login_data[k] = extra[k]
-                    except Exception:
-                        pass
-            if login_data.get("openid") and login_data.get("access_token"):
-                return _exchange_token(http, login_data)
+        if not self._finished:
+            self.state = "expired"
+            self.message = "二维码已失效（超时）"
+            self._finished = True
+
+    def _finish_login(self, redirect_url: str):
+        login_data = _extract_login_data(redirect_url)
+        if not (login_data.get("openid") and login_data.get("access_token")):
+            # 尝试通过 keystr 补全
+            for key in ("redirect_uri_key", "keystr", "key"):
+                keystr = login_data.get(key, "")
+                if not keystr:
+                    continue
+                try:
+                    s2, b2 = self.http.request(OPENMOBILE_REDIRECT_URL, params={"keystr": keystr},
+                                               headers={"Referer": "https://imgcache.qq.com/"})
+                    auth_url = _extract_auth_url(b2.decode("utf-8", errors="ignore"))
+                    if auth_url:
+                        extra = _extract_login_data(auth_url)
+                        for k in ("openid", "access_token", "appid", "pay_token"):
+                            if not login_data.get(k) and extra.get(k):
+                                login_data[k] = extra[k]
+                except Exception:
+                    pass
+        if not (login_data.get("openid") and login_data.get("access_token")):
             raise RuntimeError("登录成功但未取得 openid/access_token")
-        if code == "65":
-            raise RuntimeError("二维码已失效，请重新运行登录")
-        if code in ("66", "67"):
-            time.sleep(2)
-            continue
-        time.sleep(2)
-    raise RuntimeError("扫码超时，请重新运行登录")
+        result = _exchange_token(self.http, login_data)
+        AUTH_FILE.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.result = result
+        self.state = "success"
+        self.message = "登录成功"
 
 
 def _exchange_token(http: Http, login_data: dict):
@@ -342,6 +399,65 @@ def _exchange_token(http: Http, login_data: dict):
     if not user_id or not tid:
         raise RuntimeError("凭证为空")
     return {"userId": user_id, "tid": tid, "openid": login_data.get("openid", "")}
+
+
+# ---------- 登录会话管理（供网页调用） ----------
+_LOGIN_MUTEX = threading.Lock()
+_ACTIVE_LOGIN = None
+_ACTIVE_STATES = ("starting", "waiting", "scanned")
+
+
+def current_login():
+    return _ACTIVE_LOGIN
+
+
+def start_login(force: bool = False) -> LoginSession:
+    """开始（或复用）一次扫码登录会话。"""
+    global _ACTIVE_LOGIN
+    with _LOGIN_MUTEX:
+        s = _ACTIVE_LOGIN
+        if s is not None and not force:
+            if s.state in _ACTIVE_STATES:
+                return s
+            if s.state == "success" and load_auth() is not None:
+                return s
+        s = LoginSession()
+        _ACTIVE_LOGIN = s
+        s.start()
+        if s.state == "error":
+            print("[登录] 二维码获取失败：%s" % s.message)
+        else:
+            print("[登录] 网页扫码已就绪（%s）" % s.state)
+        return s
+
+
+def login_state_snapshot() -> dict:
+    s = _ACTIVE_LOGIN
+    if s is None:
+        return {"state": "idle", "message": "", "hasQr": False}
+    return {"state": s.state, "message": s.message, "hasQr": bool(s.qr_bytes)}
+
+
+def qq_login(timeout_sec: int = 150):
+    """命令行扫码登录（备用入口，二维码用图片查看器弹出）。"""
+    s = LoginSession(timeout_sec=timeout_sec)
+    s.start()
+    if s.state == "error":
+        raise RuntimeError(s.message)
+    try:
+        os.startfile(str(QR_FILE))
+    except Exception:
+        pass
+    print("二维码已保存到：%s（已尝试自动打开）" % QR_FILE)
+    print("请在 %d 秒内用手机 QQ 扫码（需使用绑定无畏契约的 QQ）…" % timeout_sec)
+    deadline = time.time() + timeout_sec + 15
+    while time.time() < deadline:
+        if s.state == "success" and s.result:
+            return s.result
+        if s.state in ("error", "expired"):
+            raise RuntimeError(s.message or "登录失败")
+        time.sleep(0.5)
+    raise RuntimeError("扫码超时，请重新运行登录")
 
 
 # ---------- 商店查询 ----------
@@ -392,53 +508,6 @@ def http_request_raw(url, headers=None, data=None, timeout=15):
         return e.code, e.read()
 
 
-# ---------- 本地 HTTP 服务 ----------
-class Handler(http.server.BaseHTTPRequestHandler):
-    def _send_json(self, obj, code=200):
-        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.end_headers()
-
-    def do_GET(self):
-        path = self.path.split("?")[0]
-        if path == "/api/status":
-            auth = load_auth()
-            self._send_json({"auth": auth is not None})
-        elif path == "/api/shop":
-            auth = load_auth()
-            if not auth:
-                self._send_json({"auth": False, "error": "未登录，请重启自动获取器扫码登录"}, 200)
-                return
-            try:
-                names = fetch_today_shop(auth)
-                today = time.strftime("%Y-%m-%d")
-                self._send_json({"auth": True, "date": today, "skins": [{"name": n} for n in names]})
-            except PermissionError as e:
-                self._send_json({"auth": False, "error": str(e)}, 200)
-            except Exception as e:
-                self._send_json({"auth": True, "error": f"获取失败：{e}"}, 200)
-        elif path == "/api/login":
-            self._send_json({"ok": True, "msg": "登录请重启程序并扫码"}, 200)
-        else:
-            self._send_json({"ok": False}, 404)
-
-    def log_message(self, *args):
-        pass
-
-
 def load_auth():
     if AUTH_FILE.exists():
         try:
@@ -450,33 +519,144 @@ def load_auth():
     return None
 
 
+def drop_auth():
+    """凭证失效时自动清理，用户无需手动删除 auth.json。"""
+    try:
+        if AUTH_FILE.exists():
+            AUTH_FILE.unlink()
+    except Exception:
+        pass
+
+
+# ---------- 本地 HTTP 服务 ----------
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "ValShopFetcher/%d" % SERVER_VERSION
+
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+
+    def _send_json(self, obj, code=200):
+        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._cors()
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _send_png(self, data: bytes):
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self._cors()
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        if path == "/api/status":
+            st = login_state_snapshot()
+            self._send_json({"auth": load_auth() is not None, "version": SERVER_VERSION,
+                             "login": st})
+        elif path == "/api/shop":
+            self._serve_shop(retry=qs.get("retry", ["0"])[0] == "1")
+        elif path == "/api/login":
+            force = qs.get("force", ["0"])[0] == "1"
+            s = start_login(force=force)
+            self._send_json({"ok": s.state not in ("error",), "state": s.state,
+                             "message": s.message, "qr": bool(s.qr_bytes),
+                             "version": SERVER_VERSION})
+        elif path == "/api/login/status":
+            st = login_state_snapshot()
+            st["auth"] = load_auth() is not None
+            self._send_json(st)
+        elif path == "/api/qr.png":
+            s = current_login()
+            if s is None or not s.qr_bytes:
+                s = start_login()
+            data = s.qr_bytes if s is not None else b""
+            if not data:
+                self._send_json({"ok": False, "error": (s.message if s else "未开始登录")}, 503)
+                return
+            self._send_png(data)
+        elif path == "/api/logout":
+            drop_auth()
+            self._send_json({"ok": True})
+        else:
+            self._send_json({"ok": False}, 404)
+
+    def _serve_shop(self, retry: bool = False):
+        auth = load_auth()
+        if not auth:
+            s = start_login()
+            self._send_json({"auth": False, "needLogin": True,
+                             "error": "未登录，请在网页内扫码登录",
+                             "loginState": s.state, "loginMessage": s.message})
+            return
+        try:
+            names = fetch_today_shop(auth)
+            today = time.strftime("%Y-%m-%d")
+            self._send_json({"auth": True, "date": today,
+                             "skins": [{"name": n} for n in names]})
+        except PermissionError as e:
+            if retry:
+                # 刚扫码成功就再次失败：保留凭证，交给用户重试，避免反复弹码
+                self._send_json({"auth": True, "error": "刚完成登录但获取仍然失败：%s" % e})
+                return
+            drop_auth()
+            s = start_login()
+            self._send_json({"auth": False, "needLogin": True, "error": str(e),
+                             "loginState": s.state, "loginMessage": s.message})
+        except Exception as e:
+            self._send_json({"auth": True, "error": f"获取失败：{e}"})
+
+    def log_message(self, *args):
+        pass
+
+
 def main():
+    if "--login" in sys.argv:
+        print("无畏契约商店自动获取器 · 命令行扫码登录")
+        print("=" * 40)
+        auth = load_auth()
+        if auth:
+            print("已检测到登录凭证（userId=%s…），无需重新登录。" % str(auth["userId"])[:6])
+            print("如需强制重新登录，请先删除 auth.json 或使用网页内扫码。")
+            return
+        try:
+            auth = qq_login(timeout_sec=150)
+            print("登录成功！凭证已保存到 auth.json")
+        except Exception as e:
+            print("登录失败：%s" % e)
+            input("按回车键退出…")
+        return
+
     print("无畏契约每日商店自动获取器")
     print("=" * 40)
     auth = load_auth()
     if auth:
         print("已检测到登录凭证（userId=%s…）" % str(auth["userId"])[:6])
-        print("如需重新扫码登录，请删除 auth.json 后重启本程序。")
     else:
-        print("首次使用，即将弹出 QQ 扫码登录窗口…")
-        try:
-            auth = qq_login(timeout_sec=120)
-            AUTH_FILE.write_text(json.dumps(auth, ensure_ascii=False, indent=2), encoding="utf-8")
-            print("登录成功！凭证已保存。")
-        except Exception as e:
-            print("登录失败：%s" % e)
-            print("按回车键退出…")
-            input()
-            return
-    # 启动本地服务
+        print("尚未登录：打开网页点「自动获取今日商店」时，网页里会直接弹出二维码。")
     try:
         server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError as e:
         print("端口 %d 被占用（可能已启动）：%s" % (PORT, e))
-        input()
+        input("按回车键退出…")
         return
     print("本地服务已启动：http://localhost:%d" % PORT)
-    print("现在打开网页，点击「自动获取今日商店」即可记录今日 4 个皮肤。")
+    print("现在打开网页，点击「自动获取今日商店」。登录凭证失效时会在网页内弹出二维码，无需删除 auth.json。")
     print("关闭本窗口即停止服务。")
     try:
         server.serve_forever()
